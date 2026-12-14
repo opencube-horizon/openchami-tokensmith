@@ -67,6 +67,14 @@ type Options struct {
 	StaticKeys []crypto.PublicKey
 	JWKSURLs   []string
 
+	// ExternalIssuers are issuers of standard OIDC tokens (an external identity
+	// provider). For their tokens the kid only has to name a key of the
+	// configured JWKS (it need not be an RFC 7638 thumbprint), only the RFC 7519
+	// core claims (exp, iat, iss, sub, aud) are required instead of TokenSmith's
+	// session claims, and all token claims reach the Mapper. Each must also be
+	// listed in Issuers.
+	ExternalIssuers []string
+
 	// Deterministic JWKS caching.
 	JWKSCacheSoftTTL time.Duration
 	JWKSCacheHardTTL time.Duration
@@ -126,6 +134,12 @@ func (o Options) withDefaults() (Options, error) {
 		}
 	}
 
+	for _, iss := range out.ExternalIssuers {
+		if !stringInSlice(iss, out.Issuers) {
+			return Options{}, fmt.Errorf("external issuer %q is not in Issuers", iss)
+		}
+	}
+
 	if out.ValidateIssuer && len(out.Issuers) == 0 {
 		return Options{}, errors.New("issuer validation enabled but no issuers configured")
 	}
@@ -182,7 +196,9 @@ func Middleware(opt Options) (func(http.Handler) http.Handler, error) {
 				if !ok || kid == "" {
 					return nil, errors.New("missing kid header")
 				}
-				if !keys.IsRFC7638Thumbprint(kid) {
+				// The kid still has to match a trusted key below; the issuer is
+				// verified after the signature.
+				if !keys.IsRFC7638Thumbprint(kid) && !stringInSlice(claims.Issuer, opt.ExternalIssuers) {
 					return nil, errors.New("invalid kid header format")
 				}
 				alg := t.Method.Alg()
@@ -228,13 +244,24 @@ func Middleware(opt Options) (func(http.Handler) http.Handler, error) {
 				http.Error(w, "invalid token", http.StatusUnauthorized)
 				return
 			}
-			if err := claims.ValidateAt(true, now); err != nil {
+			external := stringInSlice(claims.Issuer, opt.ExternalIssuers)
+			if external {
+				err = validateCoreClaims(claims)
+			} else {
+				err = claims.ValidateAt(true, now)
+			}
+			if err != nil {
 				logAuthNFailure(r, "claims_validation_failed", err)
 				http.Error(w, "invalid token", http.StatusUnauthorized)
 				return
 			}
 
-			mapClaims, err := tsClaimsToMapClaims(claims)
+			var mapClaims jwt.MapClaims
+			if external {
+				mapClaims, err = rawMapClaims(tokStr)
+			} else {
+				mapClaims, err = tsClaimsToMapClaims(claims)
+			}
 			if err != nil {
 				logAuthNFailure(r, "invalid_token_claims_type", nil)
 				http.Error(w, "invalid token claims", http.StatusUnauthorized)
@@ -298,6 +325,33 @@ func Middleware(opt Options) (func(http.Handler) http.Handler, error) {
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}, nil
+}
+
+// validateCoreClaims checks the RFC 7519 claims required of external OIDC
+// tokens; exp, nbf and iat times are already checked by the parser.
+func validateCoreClaims(claims *tstoken.TSClaims) error {
+	switch {
+	case claims.ExpiresAt == nil:
+		return errors.New("exp claim is required")
+	case claims.IssuedAt == nil:
+		return errors.New("iat claim is required")
+	case claims.Issuer == "":
+		return tstoken.ErrMissingIssuer
+	case claims.Subject == "":
+		return tstoken.ErrMissingSubject
+	case len(claims.Audience) == 0:
+		return tstoken.ErrMissingAudience
+	}
+	return nil
+}
+
+// rawMapClaims returns all claims of a token whose signature was verified.
+func rawMapClaims(tokStr string) (jwt.MapClaims, error) {
+	out := jwt.MapClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(tokStr, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func tsClaimsToMapClaims(claims *tstoken.TSClaims) (jwt.MapClaims, error) {
